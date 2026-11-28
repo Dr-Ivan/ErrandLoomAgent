@@ -1,0 +1,17 @@
+services:
+  litellm:
+    image: ghcr.io/berriai/litellm:v1.110.2
+    command: ["--config", "/app/errandloom.yaml", "--port", "4000"]
+    ports:
+      - "127.0.0.1:4000:4000"
+    volumes:
+      - ./litellm.yaml:/app/errandloom.yaml:ro
+    environment:
+      YAGPT_API_KEY: "${YAGPT_API_KEY:?YAGPT_API_KEY is required}"
+      YAGPT_MODEL: "openai/gpt://${YAGPT_FOLDER_ID:?YAGPT_FOLDER_ID is required}/yandexgpt-5.1"
+      LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY is required}"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:4000/health/liveliness', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 20

@@ -1,0 +1,17 @@
+model_list:
+  - model_name: yandex-demo
+    litellm_params:
+      model: os.environ/YAGPT_MODEL
+      api_base: https://ai.api.cloud.yandex.net/v1
+      api_key: os.environ/YAGPT_API_KEY
+      max_tokens: 256
+
+litellm_settings:
+  request_timeout: 25
+  telemetry: false
+
+router_settings:
+  num_retries: 0
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
