@@ -5,10 +5,12 @@ import com.errandloom.agent.core.AgentLoop;
 import com.errandloom.agent.core.Tool;
 import com.errandloom.agent.gateway.DemoModelGateway;
 import com.errandloom.agent.gateway.HttpModelGateway;
+import com.errandloom.agent.sandbox.DockerSandbox;
 import com.errandloom.agent.tools.files.ListDirectoryTool;
 import com.errandloom.agent.tools.files.ListTreeTool;
 import com.errandloom.agent.tools.files.ReadFileTool;
 import com.errandloom.agent.tools.files.WorkspaceSession;
+import com.errandloom.agent.tools.shell.RunShellTool;
 
 import java.io.BufferedReader;
 import java.io.Console;
@@ -17,6 +19,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
 public final class Main {
@@ -36,15 +39,18 @@ public final class Main {
     }
 
     private static int run(String[] args) throws IOException {
-        boolean useGateway = args.length == 2 && "--gateway".equals(args[0]);
-        if (!useGateway && (args.length != 1 || "--gateway".equals(args[0]))) {
-            System.err.println("Формат запуска: [--gateway] <рабочая-папка>.");
+        boolean useGateway = args.length > 0 && "--gateway".equals(args[0]);
+        boolean useShell = useGateway && args.length > 1 && "--shell".equals(args[1]);
+        int workspaceIndex = useShell ? 2 : (useGateway ? 1 : 0);
+        if (args.length != workspaceIndex + 1 || "--shell".equals(args[workspaceIndex])
+                || "--gateway".equals(args[workspaceIndex])) {
+            System.err.println("Формат запуска: [--gateway [--shell]] <рабочая-папка>.");
             return 2;
         }
 
         Path workspace;
         try {
-            workspace = Path.of(args[useGateway ? 1 : 0]);
+            workspace = Path.of(args[workspaceIndex]);
         } catch (InvalidPathException exception) {
             System.err.println("Путь к рабочей папке недопустим.");
             return 2;
@@ -64,8 +70,12 @@ public final class Main {
         String answer;
         if (useGateway) {
             var session = new WorkspaceSession(workspace, new ConsoleEditApproval(console), System.getenv("ERRANDLOOM_SKILL"));
+            var tools = new ArrayList<>(session.tools());
+            if (useShell) {
+                tools.add(new RunShellTool(new DockerSandbox(workspace)));
+            }
             try (var gateway = HttpModelGateway.fromEnvironment()) {
-                answer = new AgentLoop(session.contextualize(gateway), session.tools(), 3).run(request);
+                answer = new AgentLoop(session.contextualize(gateway), tools, 3).run(request);
             }
         } else {
             var tools = List.<Tool>of(
