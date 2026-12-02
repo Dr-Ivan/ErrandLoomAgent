@@ -5,6 +5,7 @@ import com.errandloom.agent.core.AgentLoop;
 import com.errandloom.agent.core.Tool;
 import com.errandloom.agent.gateway.DemoModelGateway;
 import com.errandloom.agent.gateway.HttpModelGateway;
+import com.errandloom.agent.mcp.GitHubMcp;
 import com.errandloom.agent.sandbox.DockerSandbox;
 import com.errandloom.agent.tools.files.ListDirectoryTool;
 import com.errandloom.agent.tools.files.ListTreeTool;
@@ -20,9 +21,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 public final class Main {
+    private static final Set<String> GATEWAY_OPTIONS = Set.of("--shell", "--mcp");
+
     private Main() {}
 
     public static void main(String[] args) {
@@ -40,12 +45,16 @@ public final class Main {
 
     private static int run(String[] args) throws IOException {
         boolean useGateway = args.length > 0 && "--gateway".equals(args[0]);
-        boolean useShell = useGateway && args.length > 1 && "--shell".equals(args[1]);
-        int workspaceIndex = useShell ? 2 : (useGateway ? 1 : 0);
-        if (args.length != workspaceIndex + 1 || "--shell".equals(args[workspaceIndex])
-                || "--gateway".equals(args[workspaceIndex])) {
-            System.err.println("Формат запуска: [--gateway [--shell]] <рабочая-папка>.");
-            return 2;
+        int workspaceIndex = args.length - 1;
+        if (workspaceIndex < (useGateway ? 1 : 0) || (!useGateway && workspaceIndex != 0)
+                || GATEWAY_OPTIONS.contains(args[workspaceIndex]) || "--gateway".equals(args[workspaceIndex])) {
+            return usageError();
+        }
+        var options = new HashSet<String>();
+        for (int index = 1; index < workspaceIndex; index++) {
+            if (!GATEWAY_OPTIONS.contains(args[index]) || !options.add(args[index])) {
+                return usageError();
+            }
         }
 
         Path workspace;
@@ -71,10 +80,14 @@ public final class Main {
         if (useGateway) {
             var session = new WorkspaceSession(workspace, new ConsoleEditApproval(console), System.getenv("ERRANDLOOM_SKILL"));
             var tools = new ArrayList<>(session.tools());
-            if (useShell) {
+            if (options.contains("--shell")) {
                 tools.add(new RunShellTool(new DockerSandbox(workspace)));
             }
-            try (var gateway = HttpModelGateway.fromEnvironment()) {
+            try (var gateway = HttpModelGateway.fromEnvironment();
+                 var mcp = options.contains("--mcp") ? GitHubMcp.fromEnvironment() : null) {
+                if (mcp != null) {
+                    tools.add(mcp.tool());
+                }
                 answer = new AgentLoop(session.contextualize(gateway), tools, 3).run(request);
             }
         } else {
@@ -84,5 +97,10 @@ public final class Main {
         }
         System.out.println(answer.replaceAll("[\\p{Cc}&&[^\\n\\t]]", "?"));
         return 0;
+    }
+
+    private static int usageError() {
+        System.err.println("Формат запуска: [--gateway [--shell] [--mcp]] <рабочая-папка>.");
+        return 2;
     }
 }
