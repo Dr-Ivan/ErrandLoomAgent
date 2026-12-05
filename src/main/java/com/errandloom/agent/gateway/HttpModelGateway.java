@@ -3,12 +3,14 @@ package com.errandloom.agent.gateway;
 import com.errandloom.agent.core.Message;
 import com.errandloom.agent.core.ModelGateway;
 import com.errandloom.agent.core.Tool;
+import com.errandloom.agent.observability.AgentTelemetry;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.opentelemetry.api.trace.SpanKind;
 
 import java.io.IOException;
 import java.net.URI;
@@ -37,8 +39,13 @@ public final class HttpModelGateway implements ModelGateway, AutoCloseable {
     private final String model;
     private final String apiKey;
     private final HttpClient client;
+    private final AgentTelemetry telemetry;
 
     HttpModelGateway(URI endpoint, String model, String apiKey) {
+        this(endpoint, model, apiKey, AgentTelemetry.noop());
+    }
+
+    HttpModelGateway(URI endpoint, String model, String apiKey, AgentTelemetry telemetry) {
         validateEndpoint(endpoint);
         if (apiKey.isBlank() || apiKey.chars().anyMatch(character -> character < 33 || character > 126)) {
             throw new IllegalStateException("Ключ LLM-шлюза должен состоять из печатных ASCII-символов без пробелов.");
@@ -46,6 +53,7 @@ public final class HttpModelGateway implements ModelGateway, AutoCloseable {
         this.endpoint = endpoint;
         this.model = model;
         this.apiKey = apiKey;
+        this.telemetry = telemetry;
         this.client = HttpClient.newBuilder()
                 .connectTimeout(CONNECT_TIMEOUT)
                 .followRedirects(HttpClient.Redirect.NEVER)
@@ -53,6 +61,10 @@ public final class HttpModelGateway implements ModelGateway, AutoCloseable {
     }
 
     public static HttpModelGateway fromEnvironment() {
+        return fromEnvironment(AgentTelemetry.noop());
+    }
+
+    public static HttpModelGateway fromEnvironment(AgentTelemetry telemetry) {
         String endpointValue = requiredSetting("ERRANDLOOM_LLM_ENDPOINT");
         URI endpoint;
         try {
@@ -61,7 +73,7 @@ public final class HttpModelGateway implements ModelGateway, AutoCloseable {
             throw new IllegalStateException("ERRANDLOOM_LLM_ENDPOINT должен содержать корректный URI шлюза.");
         }
         return new HttpModelGateway(endpoint, requiredSetting("ERRANDLOOM_LLM_MODEL"),
-                requiredSetting("ERRANDLOOM_LLM_API_KEY"));
+                requiredSetting("ERRANDLOOM_LLM_API_KEY"), telemetry);
     }
 
     @Override
@@ -83,7 +95,14 @@ public final class HttpModelGateway implements ModelGateway, AutoCloseable {
             }
         }
 
-        return readReply(send(JSON.writeValueAsString(payload)));
+        try (var operation = telemetry.start("llm.request", SpanKind.CLIENT)) {
+            operation.attribute("model", model);
+            JsonNode root = readJson(send(JSON.writeValueAsString(payload), operation));
+            recordUsage(root.path("usage"), operation);
+            Message.Assistant reply = readReply(root);
+            operation.success();
+            return reply;
+        }
     }
 
     @Override
@@ -143,13 +162,13 @@ public final class HttpModelGateway implements ModelGateway, AutoCloseable {
         }
     }
 
-    private String send(String json) throws IOException {
-        HttpRequest request = HttpRequest.newBuilder(endpoint)
+    private String send(String json, AgentTelemetry.Operation operation) throws IOException {
+        var requestBuilder = HttpRequest.newBuilder(endpoint)
                 .header("Authorization", "Bearer " + apiKey)
                 .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
-                .build();
+                .header("Accept", "application/json");
+        telemetry.injectTrace(requestBuilder);
+        HttpRequest request = requestBuilder.POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8)).build();
 
         var bodyHandler = HttpResponse.BodyHandlers.limiting(
                 HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), MAX_RESPONSE_BYTES);
@@ -163,19 +182,56 @@ public final class HttpModelGateway implements ModelGateway, AutoCloseable {
             throw new IOException("Запрос к LLM-шлюзу прерван.");
         } catch (TimeoutException exception) {
             pending.cancel(true);
+            operation.attribute("error_type", "gateway_timeout");
             throw new IOException("Истекло время ожидания ответа LLM-шлюза.");
         } catch (ExecutionException exception) {
             throw new IOException("Сбой соединения с LLM-шлюзом или превышен лимит размера ответа.");
         }
 
-        if (response.statusCode() < 200 || response.statusCode() >= 300) {
-            throw new IOException("LLM-шлюз вернул HTTP " + response.statusCode() + ".");
+        int status = response.statusCode();
+        operation.attribute("http_status", status);
+        response.headers().firstValue("x-litellm-call-id")
+                .filter(id -> id.matches("[0-9a-fA-F-]{36}"))
+                .ifPresent(id -> operation.attribute("gateway_request_id", id));
+        if (status < 200 || status >= 300) {
+            if (isBudgetExceeded(response.body())) {
+                operation.attribute("error_type", "budget_exceeded");
+                throw new IOException("Бюджет рабочего ключа LiteLLM исчерпан.");
+            }
+            if (status == 408 || status == 504) {
+                operation.attribute("error_type", "gateway_timeout");
+                throw new IOException("LLM-шлюз сообщил о тайм-ауте запроса (HTTP " + status + ").");
+            }
+            throw new IOException("LLM-шлюз вернул HTTP " + status + ".");
         }
         return response.body();
     }
 
-    private static Message.Assistant readReply(String body) throws IOException {
-        JsonNode root = readJson(body);
+    private static boolean isBudgetExceeded(String response) {
+        try {
+            JsonNode error = readJson(response).path("error");
+            return "budget_exceeded".equals(error.path("type").asText())
+                    || "budget_exceeded".equals(error.path("code").asText())
+                    || error.path("message").asText().startsWith("Budget has been exceeded!");
+        } catch (IOException exception) {
+            return false;
+        }
+    }
+
+    private static void recordUsage(JsonNode usage, AgentTelemetry.Operation operation) {
+        boolean reported = true;
+        for (String counter : List.of("prompt_tokens", "completion_tokens", "total_tokens")) {
+            JsonNode value = usage.path(counter);
+            if (value.isIntegralNumber() && value.canConvertToLong() && value.longValue() >= 0) {
+                operation.attribute(counter, value.longValue());
+            } else {
+                reported = false;
+            }
+        }
+        operation.attribute("usage_reported", reported);
+    }
+
+    private static Message.Assistant readReply(JsonNode root) throws IOException {
         JsonNode choices = root.path("choices");
         JsonNode choice = choices.path(0);
         JsonNode message = choice.path("message");
