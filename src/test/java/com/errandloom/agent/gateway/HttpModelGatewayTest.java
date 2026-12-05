@@ -21,6 +21,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -205,6 +206,49 @@ class HttpModelGatewayTest {
         assertThrows(IllegalStateException.class, () ->
                 new HttpModelGateway(URI.create("http://gateway.example/v1/chat/completions"),
                         "test-model", "test-gateway-key"));
+    }
+
+    @Test
+    void requestsFloatEmbeddingsOnTheSameGatewayWithTheModelDefaultDimensions() throws IOException {
+        var requests = new CopyOnWriteArrayList<CapturedRequest>();
+        String vector = String.join(",", Collections.nCopies(256, "0.5"));
+        server.createContext("/v1/embeddings", exchange -> {
+            try (exchange) {
+                requests.add(new CapturedRequest(exchange.getRequestMethod(),
+                        exchange.getRequestHeaders().getFirst("Authorization"),
+                        new JsonMapper().readTree(exchange.getRequestBody())));
+                respond(exchange, 200, "{\"data\":[{\"index\":0,\"embedding\":[" + vector + "]}]}");
+            }
+        });
+
+        try (var gateway = newGateway()) {
+            float[] embedding = gateway.embed("yandex-memory-doc", "Имя испытательного стенда");
+            assertEquals(256, embedding.length);
+            assertEquals(0.5f, embedding[0]);
+        }
+
+        assertEquals(1, requests.size());
+        var request = requests.getFirst();
+        assertEquals("POST", request.method());
+        assertEquals("Bearer test-gateway-key", request.authorization());
+        assertEquals("yandex-memory-doc", request.json().path("model").textValue());
+        assertEquals("Имя испытательного стенда", request.json().path("input").textValue());
+        assertEquals("float", request.json().path("encoding_format").textValue());
+        assertFalse(request.json().has("dimensions"));
+    }
+
+    @Test
+    void rejectsAnEmbeddingWithUnexpectedDimensions() throws IOException {
+        server.createContext("/v1/embeddings", exchange -> {
+            try (exchange) {
+                respond(exchange, 200, "{\"data\":[{\"index\":0,\"embedding\":[1.0,0.0]}]}");
+            }
+        });
+
+        try (var gateway = newGateway()) {
+            var error = assertThrows(IOException.class, () -> gateway.embed("yandex-memory-query", "Стенд"));
+            assertEquals("Некорректный ответ LLM-шлюза.", error.getMessage());
+        }
     }
 
     private HttpModelGateway newGateway() {
