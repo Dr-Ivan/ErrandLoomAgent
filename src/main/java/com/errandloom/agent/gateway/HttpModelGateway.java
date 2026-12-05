@@ -34,6 +34,7 @@ public final class HttpModelGateway implements ModelGateway, AutoCloseable {
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration RESPONSE_TIMEOUT = Duration.ofSeconds(30);
     private static final int MAX_RESPONSE_BYTES = 1024 * 1024;
+    public static final int EMBEDDING_DIMENSIONS = 256;
 
     private final URI endpoint;
     private final String model;
@@ -78,6 +79,21 @@ public final class HttpModelGateway implements ModelGateway, AutoCloseable {
 
     @Override
     public Message.Assistant complete(List<Message> history, List<Tool.Definition> tools) throws IOException {
+        try (var operation = telemetry.start("llm.request", SpanKind.CLIENT)) {
+            operation.attribute("model", model);
+            JsonNode root = readJson(send(endpoint, chatBody(history, tools), operation));
+            recordUsage(root.path("usage"), operation, "prompt_tokens", "completion_tokens", "total_tokens");
+            Message.Assistant reply = readReply(root);
+            operation.success();
+            return reply;
+        }
+    }
+
+    public int requestBytes(List<Message> history, List<Tool.Definition> tools) throws IOException {
+        return chatBody(history, tools).length;
+    }
+
+    private byte[] chatBody(List<Message> history, List<Tool.Definition> tools) throws IOException {
         ObjectNode payload = JSON.createObjectNode()
                 .put("model", model)
                 .put("stream", false);
@@ -95,13 +111,44 @@ public final class HttpModelGateway implements ModelGateway, AutoCloseable {
             }
         }
 
-        try (var operation = telemetry.start("llm.request", SpanKind.CLIENT)) {
-            operation.attribute("model", model);
-            JsonNode root = readJson(send(JSON.writeValueAsString(payload), operation));
-            recordUsage(root.path("usage"), operation);
-            Message.Assistant reply = readReply(root);
+        return JSON.writeValueAsBytes(payload);
+    }
+
+    public float[] embed(String modelAlias, String text) throws IOException {
+        if (!endpoint.getPath().endsWith("/chat/completions")) {
+            throw new IOException("Для памяти нужен адрес чата шлюза с окончанием /chat/completions.");
+        }
+        URI embeddings = endpoint.resolve("../embeddings");
+        var payload = JSON.createObjectNode()
+                .put("model", modelAlias)
+                .put("input", text)
+                .put("encoding_format", "float");
+        try (var operation = telemetry.start("llm.embedding", SpanKind.CLIENT)) {
+            operation.attribute("model", modelAlias);
+            var root = readJson(send(embeddings, JSON.writeValueAsBytes(payload), operation));
+            recordUsage(root.path("usage"), operation, "prompt_tokens", "total_tokens");
+            var data = root.path("data");
+            var row = data.path(0);
+            var vector = row.path("embedding");
+            if (!data.isArray() || data.size() != 1 || !row.path("index").isIntegralNumber()
+                    || row.path("index").asInt() != 0 || !vector.isArray() || vector.size() != EMBEDDING_DIMENSIONS) {
+                throw invalidReply();
+            }
+            float[] result = new float[EMBEDDING_DIMENSIONS];
+            boolean nonZero = false;
+            for (int i = 0; i < result.length; i++) {
+                JsonNode component = vector.get(i);
+                if (!component.isNumber() || !Float.isFinite(component.floatValue())) {
+                    throw invalidReply();
+                }
+                result[i] = component.floatValue();
+                nonZero |= result[i] != 0;
+            }
+            if (!nonZero) {
+                throw invalidReply();
+            }
             operation.success();
-            return reply;
+            return result;
         }
     }
 
@@ -142,6 +189,8 @@ public final class HttpModelGateway implements ModelGateway, AutoCloseable {
             case Message.SystemPolicy policy -> target.put("role", "system").put("content", policy.text());
             case Message.WorkspaceContext context -> target.put("role", "user")
                     .put("content", "Контекст рабочей папки (JSON)\n" + context.json());
+            case Message.MemoryContext context -> target.put("role", "user")
+                    .put("content", "Данные памяти (JSON)\n" + context.json());
             case Message.User user -> target.put("role", "user").put("content", user.text());
             case Message.Answer answer -> target.put("role", "assistant").put("content", answer.text());
             case Message.ToolRequest request -> {
@@ -162,13 +211,13 @@ public final class HttpModelGateway implements ModelGateway, AutoCloseable {
         }
     }
 
-    private String send(String json, AgentTelemetry.Operation operation) throws IOException {
-        var requestBuilder = HttpRequest.newBuilder(endpoint)
+    private String send(URI requestEndpoint, byte[] json, AgentTelemetry.Operation operation) throws IOException {
+        var requestBuilder = HttpRequest.newBuilder(requestEndpoint)
                 .header("Authorization", "Bearer " + apiKey)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json");
         telemetry.injectTrace(requestBuilder);
-        HttpRequest request = requestBuilder.POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8)).build();
+        HttpRequest request = requestBuilder.POST(HttpRequest.BodyPublishers.ofByteArray(json)).build();
 
         var bodyHandler = HttpResponse.BodyHandlers.limiting(
                 HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), MAX_RESPONSE_BYTES);
@@ -218,9 +267,9 @@ public final class HttpModelGateway implements ModelGateway, AutoCloseable {
         }
     }
 
-    private static void recordUsage(JsonNode usage, AgentTelemetry.Operation operation) {
+    private static void recordUsage(JsonNode usage, AgentTelemetry.Operation operation, String... counters) {
         boolean reported = true;
-        for (String counter : List.of("prompt_tokens", "completion_tokens", "total_tokens")) {
+        for (String counter : counters) {
             JsonNode value = usage.path(counter);
             if (value.isIntegralNumber() && value.canConvertToLong() && value.longValue() >= 0) {
                 operation.attribute(counter, value.longValue());
