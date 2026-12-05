@@ -3,15 +3,64 @@ services:
     image: ghcr.io/berriai/litellm:v1.110.2
     command: ["--config", "/app/errandloom.yaml", "--port", "4000"]
     ports:
-      - "127.0.0.1:4000:4000"
+      - "127.0.0.1:${ERRANDLOOM_GATEWAY_PORT:-4000}:4000"
     volumes:
       - ./litellm.yaml:/app/errandloom.yaml:ro
     environment:
       YAGPT_API_KEY: "${YAGPT_API_KEY:?YAGPT_API_KEY is required}"
       YAGPT_MODEL: "openai/gpt://${YAGPT_FOLDER_ID:?YAGPT_FOLDER_ID is required}/yandexgpt-5.1"
+      YAGPT_FLASH_MODEL: "openai/gpt://${YAGPT_FOLDER_ID:?YAGPT_FOLDER_ID is required}/aliceai-llm-flash"
       LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY is required}"
+      DATABASE_URL: "postgresql://litellm:${ERRANDLOOM_POSTGRES_PASSWORD:?ERRANDLOOM_POSTGRES_PASSWORD is required}@postgres:5432/litellm"
+      OTEL_EXPORTER: otlp_http
+      OTEL_ENDPOINT: http://jaeger:4318/v1/traces
+      OTEL_SERVICE_NAME: errandloom-gateway
+    depends_on:
+      postgres:
+        condition: service_healthy
+      jaeger:
+        condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:4000/health/liveliness', timeout=2).close()"]
       interval: 3s
       timeout: 3s
       retries: 20
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: "${ERRANDLOOM_POSTGRES_PASSWORD:?ERRANDLOOM_POSTGRES_PASSWORD is required}"
+    volumes:
+      - gateway-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "litellm", "-d", "litellm"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  jaeger:
+    image: cr.jaegertracing.io/jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
+    command: ["--config=/etc/jaeger/errandloom.yaml"]
+    ports:
+      - "127.0.0.1:${ERRANDLOOM_JAEGER_PORT:-16686}:16686"
+      - "127.0.0.1:${ERRANDLOOM_OTLP_PORT:-4318}:4318"
+    volumes:
+      - ./jaeger.yaml:/etc/jaeger/errandloom.yaml:ro
+      - gateway-traces:/tmp/jaeger
+    depends_on:
+      trace-storage-init:
+        condition: service_completed_successfully
+  trace-storage-init:
+    image: alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER]
+    command: ["/bin/sh", "-ec", "chmod 0700 /traces && chown 10001:10001 /traces"]
+    volumes:
+      - gateway-traces:/traces
+
+volumes:
+  gateway-data:
+  gateway-traces:
