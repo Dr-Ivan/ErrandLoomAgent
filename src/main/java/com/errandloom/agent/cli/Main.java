@@ -6,6 +6,7 @@ import com.errandloom.agent.core.Tool;
 import com.errandloom.agent.gateway.DemoModelGateway;
 import com.errandloom.agent.gateway.HttpModelGateway;
 import com.errandloom.agent.mcp.GitHubMcp;
+import com.errandloom.agent.observability.AgentTelemetry;
 import com.errandloom.agent.sandbox.DockerSandbox;
 import com.errandloom.agent.tools.files.ListDirectoryTool;
 import com.errandloom.agent.tools.files.ListTreeTool;
@@ -83,12 +84,13 @@ public final class Main {
             if (options.contains("--shell")) {
                 tools.add(new RunShellTool(new DockerSandbox(workspace)));
             }
-            try (var gateway = HttpModelGateway.fromEnvironment();
+            try (var telemetry = AgentTelemetry.fromEnvironment();
+                 var gateway = HttpModelGateway.fromEnvironment(telemetry);
                  var mcp = options.contains("--mcp") ? GitHubMcp.fromEnvironment() : null) {
                 if (mcp != null) {
                     tools.add(mcp.tool());
                 }
-                answer = new AgentLoop(session.contextualize(gateway), tools, 3).run(request);
+                answer = new AgentLoop(session.contextualize(gateway), tools, 3, telemetry).run(request);
             }
         } else {
             var tools = List.<Tool>of(
