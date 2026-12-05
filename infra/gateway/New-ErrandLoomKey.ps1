@@ -6,7 +6,8 @@
     [ValidateNotNullOrEmpty()]
     [string] $KeyAlias = 'errandloom-agent',
     [ValidateRange(1, 65535)]
-    [int] $Port = 4000
+    [int] $Port = 4000,
+    [switch] $IncludeMemory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,9 +19,13 @@ if ([string]::IsNullOrWhiteSpace($env:LITELLM_MASTER_KEY)) {
 }
 
 $base = "http://127.0.0.1:$Port"
+$models = @('yandex-demo', 'yandex-flash')
+if ($IncludeMemory) {
+    $models += @('yandex-memory-doc', 'yandex-memory-query')
+}
 $body = [ordered]@{
     key_alias = $KeyAlias
-    models = @('yandex-demo', 'yandex-flash')
+    models = $models
     max_budget = $BudgetUsd
     budget_duration = $BudgetDuration
 } | ConvertTo-Json -Compress

@@ -1,0 +1,22 @@
+services:
+  litellm:
+    depends_on:
+      memory-db-init:
+        condition: service_completed_successfully
+  postgres:
+    ports:
+      - "127.0.0.1:${ERRANDLOOM_DB_PORT:-55432}:5432"
+  memory-db-init:
+    image: postgres:16-alpine
+    entrypoint: ["psql", "-X", "--quiet", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=terse", "-f", "/memory.sql"]
+    environment:
+      PGHOST: postgres
+      PGDATABASE: postgres
+      PGUSER: litellm
+      PGPASSWORD: "${ERRANDLOOM_POSTGRES_PASSWORD:?ERRANDLOOM_POSTGRES_PASSWORD is required}"
+      ERRANDLOOM_DB_PASSWORD: "${ERRANDLOOM_DB_PASSWORD:?ERRANDLOOM_DB_PASSWORD is required}"
+    volumes:
+      - ./memory.sql:/memory.sql:ro
+    depends_on:
+      postgres:
+        condition: service_healthy

@@ -19,6 +19,24 @@ model_list:
       input_cost_per_token: 0.000000819672
       output_cost_per_token: 0.000001639344
       cache_read_input_token_cost: 0.000000204918
+  - model_name: yandex-memory-doc
+    litellm_params:
+      model: os.environ/YAGPT_MEMORY_DOC_MODEL
+      api_base: https://ai.api.cloud.yandex.net/v1
+      api_key: os.environ/YAGPT_API_KEY
+    model_info:
+      mode: embedding
+      input_cost_per_token: 0.0000000827869
+      output_cost_per_token: 0
+  - model_name: yandex-memory-query
+    litellm_params:
+      model: os.environ/YAGPT_MEMORY_QUERY_MODEL
+      api_base: https://ai.api.cloud.yandex.net/v1
+      api_key: os.environ/YAGPT_API_KEY
+    model_info:
+      mode: embedding
+      input_cost_per_token: 0.0000000827869
+      output_cost_per_token: 0
 
 litellm_settings:
   request_timeout: 25

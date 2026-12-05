@@ -10,6 +10,8 @@ services:
       YAGPT_API_KEY: "${YAGPT_API_KEY:?YAGPT_API_KEY is required}"
       YAGPT_MODEL: "openai/gpt://${YAGPT_FOLDER_ID:?YAGPT_FOLDER_ID is required}/yandexgpt-5.1"
       YAGPT_FLASH_MODEL: "openai/gpt://${YAGPT_FOLDER_ID:?YAGPT_FOLDER_ID is required}/aliceai-llm-flash"
+      YAGPT_MEMORY_DOC_MODEL: "openai/emb://${YAGPT_FOLDER_ID:?YAGPT_FOLDER_ID is required}/text-embeddings-v2-doc/"
+      YAGPT_MEMORY_QUERY_MODEL: "openai/emb://${YAGPT_FOLDER_ID:?YAGPT_FOLDER_ID is required}/text-embeddings-v2-query/"
       LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY is required}"
       DATABASE_URL: "postgresql://litellm:${ERRANDLOOM_POSTGRES_PASSWORD:?ERRANDLOOM_POSTGRES_PASSWORD is required}@postgres:5432/litellm"
       OTEL_EXPORTER: otlp_http
