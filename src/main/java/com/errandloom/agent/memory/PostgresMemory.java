@@ -1,16 +1,15 @@
 package com.errandloom.agent.memory;
 
 import com.errandloom.agent.gateway.HttpModelGateway;
+import com.errandloom.agent.storage.AgentDatabase;
 
 import java.io.IOException;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.PriorityQueue;
-import java.util.Properties;
 import java.util.UUID;
 
 public final class PostgresMemory {
@@ -18,46 +17,22 @@ public final class PostgresMemory {
     private static final int RECENT_TURNS = 24;
     private static final int SUMMARY_BATCH = 12;
     private static final int MAX_MATCHES = 3;
+    private static final int LISTED_SESSIONS = 30;
     private static final double MIN_SIMILARITY = 0.30;
     private static final Comparator<Match> BY_SCORE = Comparator.comparingDouble(Match::score).thenComparing(Match::id);
 
-    private final String url;
-    private final Properties connectionProperties;
+    private final AgentDatabase database;
 
-    private PostgresMemory(int port, String password) {
-        url = "jdbc:postgresql://127.0.0.1:" + port + "/errandloom";
-        connectionProperties = new Properties();
-        connectionProperties.setProperty("user", "errandloom_app");
-        connectionProperties.setProperty("password", password);
-        connectionProperties.setProperty("connectTimeout", "5");
-        connectionProperties.setProperty("socketTimeout", "10");
-        connectionProperties.setProperty("tcpKeepAlive", "true");
+    private PostgresMemory(AgentDatabase database) {
+        this.database = database;
     }
 
     public static PostgresMemory fromEnvironment() {
-        String password = System.getenv("ERRANDLOOM_DB_PASSWORD");
-        if (password == null || password.isBlank()) {
-            throw new IllegalStateException("Для диалога задай ERRANDLOOM_DB_PASSWORD.");
-        }
-        String portSetting = System.getenv("ERRANDLOOM_DB_PORT");
-        int port;
-        try {
-            port = portSetting == null || portSetting.isBlank() ? 55_432 : Integer.parseInt(portSetting);
-        } catch (NumberFormatException exception) {
-            throw new IllegalStateException("ERRANDLOOM_DB_PORT должен быть номером порта.");
-        }
-        if (port < 1 || port > 65_535) {
-            throw new IllegalStateException("ERRANDLOOM_DB_PORT должен быть номером порта.");
-        }
-        return new PostgresMemory(port, password);
-    }
-
-    private Connection connect() throws SQLException {
-        return DriverManager.getConnection(url, connectionProperties);
+        return new PostgresMemory(AgentDatabase.fromEnvironment());
     }
 
     public UUID openSession(String workspace, UUID requested) throws IOException {
-        try (var connection = connect()) {
+        try (var connection = database.connect()) {
             if (requested != null) {
                 try (var statement = connection.prepareStatement(
                         "SELECT 1 FROM agent_memory.sessions WHERE id = ? AND workspace = ?")) {
@@ -84,10 +59,33 @@ public final class PostgresMemory {
         }
     }
 
+    public SessionList listSessions(String workspace) throws IOException {
+        try (var connection = database.connect();
+             var statement = connection.prepareStatement("""
+                     SELECT id, last_turn FROM agent_memory.sessions
+                     WHERE workspace = ? ORDER BY last_turn DESC, id LIMIT ?
+                     """)) {
+            statement.setString(1, workspace);
+            statement.setInt(2, LISTED_SESSIONS + 1);
+            var sessions = new ArrayList<SessionInfo>();
+            try (var rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    if (sessions.size() == LISTED_SESSIONS) {
+                        return new SessionList(List.copyOf(sessions), true);
+                    }
+                    sessions.add(new SessionInfo(rows.getObject(1, UUID.class), rows.getInt(2)));
+                }
+                return new SessionList(List.copyOf(sessions), false);
+            }
+        } catch (SQLException exception) {
+            throw databaseError();
+        }
+    }
+
     public ActiveTurn beginTurn(String workspace, UUID sessionId) throws IOException {
         Connection connection;
         try {
-            connection = connect();
+            connection = database.connect();
         } catch (SQLException exception) {
             throw databaseError();
         }
@@ -167,7 +165,7 @@ public final class PostgresMemory {
         for (int i = 0; i < vector.length; i++) {
             components[i] = vector[i];
         }
-        try (var connection = connect(); var statement = connection.prepareStatement("""
+        try (var connection = database.connect(); var statement = connection.prepareStatement("""
                 INSERT INTO agent_memory.entries (id, workspace, text, embedding_space, dimensions, embedding)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """)) {
@@ -190,7 +188,7 @@ public final class PostgresMemory {
     }
 
     public boolean forget(String workspace, UUID id) throws IOException {
-        try (var connection = connect(); var statement = connection.prepareStatement(
+        try (var connection = database.connect(); var statement = connection.prepareStatement(
                 "DELETE FROM agent_memory.entries WHERE workspace = ? AND id = ?")) {
             statement.setString(1, workspace);
             statement.setObject(2, id);
@@ -201,7 +199,7 @@ public final class PostgresMemory {
     }
 
     boolean hasEntries(String workspace) throws IOException {
-        try (var connection = connect(); var statement = connection.prepareStatement("""
+        try (var connection = database.connect(); var statement = connection.prepareStatement("""
                 SELECT 1 FROM agent_memory.entries WHERE workspace = ? AND embedding_space = ? AND dimensions = ? LIMIT 1
                 """)) {
             bindEmbeddingScope(statement, workspace);
@@ -214,7 +212,7 @@ public final class PostgresMemory {
     }
 
     Recall similar(String workspace, float[] query) throws IOException {
-        try (var connection = connect(); var statement = connection.prepareStatement("""
+        try (var connection = database.connect(); var statement = connection.prepareStatement("""
                 SELECT id, text, embedding FROM agent_memory.entries
                 WHERE workspace = ? AND embedding_space = ? AND dimensions = ?
                 """)) {
@@ -288,6 +286,8 @@ public final class PostgresMemory {
         return new IOException("Сессия не найдена в этой рабочей папке.");
     }
 
+    public record SessionInfo(UUID id, int turns) {}
+    public record SessionList(List<SessionInfo> sessions, boolean hasMore) {}
     public record Summary(String text, int through) {}
     record Exchange(int number, String user, String answer) {}
     public record Snapshot(Summary summary, int lastTurn, List<Exchange> recent, List<Exchange> oldest) {}
