@@ -1,17 +1,18 @@
 package com.errandloom.agent.cli;
 
-
+import com.errandloom.agent.conversation.ConversationRunner;
 import com.errandloom.agent.core.AgentLoop;
 import com.errandloom.agent.core.Tool;
 import com.errandloom.agent.gateway.DemoModelGateway;
 import com.errandloom.agent.gateway.HttpModelGateway;
 import com.errandloom.agent.mcp.GitHubMcp;
-import com.errandloom.agent.memory.MemoryService;
 import com.errandloom.agent.memory.PostgresMemory;
-import com.errandloom.agent.memory.TurnContext;
 import com.errandloom.agent.observability.AgentTelemetry;
 import com.errandloom.agent.sandbox.DockerSandbox;
 import com.errandloom.agent.storage.AgentDatabase;
+import com.errandloom.agent.tasks.TaskStore;
+import com.errandloom.agent.tasks.TaskWorker;
+import com.errandloom.agent.telegram.TelegramBot;
 import com.errandloom.agent.tools.assist.AppliedTools;
 import com.errandloom.agent.tools.files.ListDirectoryTool;
 import com.errandloom.agent.tools.files.ListTreeTool;
@@ -37,8 +38,10 @@ import java.util.UUID;
 
 public final class Main {
     private static final Set<String> GATEWAY_OPTIONS = Set.of("--shell", "--mcp", "--chat", "--assist");
+    private static final Set<String> WORKER_OPTIONS = Set.of("--shell", "--mcp", "--assist");
     private static final String WATCH_REMINDERS = "--watch-reminders";
     private static final String LIST_SESSIONS = "--list-sessions";
+    private static final Set<String> SERVICE_MODES = Set.of(WATCH_REMINDERS, LIST_SESSIONS, "--queue", "--worker", "--telegram");
 
     private Main() {}
 
@@ -56,18 +59,21 @@ public final class Main {
     }
 
     private static int run(String[] args) throws IOException {
-        if (args.length > 0 && WATCH_REMINDERS.equals(args[0])) {
-            return watchReminders(args);
-        }
-        if (args.length > 0 && LIST_SESSIONS.equals(args[0])) {
-            return listSessions(args);
+        if (args.length > 0 && SERVICE_MODES.contains(args[0])) {
+            return switch (args[0]) {
+                case WATCH_REMINDERS -> watchReminders(args);
+                case LIST_SESSIONS -> listSessions(args);
+                case "--queue" -> queue(args);
+                case "--worker" -> runWorker(args);
+                case "--telegram" -> runTelegram(args);
+                default -> throw new IllegalStateException("Неизвестный режим запуска.");
+            };
         }
         boolean useGateway = args.length > 0 && "--gateway".equals(args[0]);
         int workspaceIndex = args.length - 1;
         if (workspaceIndex < (useGateway ? 1 : 0) || (!useGateway && workspaceIndex != 0)
                 || GATEWAY_OPTIONS.contains(args[workspaceIndex]) || "--gateway".equals(args[workspaceIndex])
-                || "--session".equals(args[workspaceIndex]) || WATCH_REMINDERS.equals(args[workspaceIndex])
-                || LIST_SESSIONS.equals(args[workspaceIndex])) {
+                || "--session".equals(args[workspaceIndex]) || SERVICE_MODES.contains(args[workspaceIndex])) {
             return usageError();
         }
         var options = new HashSet<String>();
@@ -116,17 +122,12 @@ public final class Main {
         if (useGateway) {
             var approval = new ConsoleEditApproval(console);
             var session = new WorkspaceSession(workspace, approval, System.getenv("ERRANDLOOM_SKILL"));
-            var tools = gatewayTools(workspace, session, options);
             try (var telemetry = AgentTelemetry.fromEnvironment();
                  var gateway = HttpModelGateway.fromEnvironment(telemetry);
                  var applied = options.contains("--assist") ? AppliedTools.fromEnvironment(workspace, approval::confirmAction) : null;
                  var mcp = options.contains("--mcp") ? GitHubMcp.fromEnvironment() : null) {
-                if (applied != null) {
-                    tools.addAll(applied.tools());
-                }
-                if (mcp != null) {
-                    tools.add(mcp.tool());
-                }
+                var tools = new ArrayList<>(session.tools());
+                tools.addAll(extraTools(workspace, options, applied, mcp == null ? null : mcp.tool()));
                 answer = new AgentLoop(session.contextualize(gateway), tools, 3, telemetry).run(request);
             }
         } else {
@@ -145,7 +146,6 @@ public final class Main {
         }
         String scope = root.toString();
         var store = PostgresMemory.fromEnvironment();
-        int limit = TurnContext.limitFromEnvironment();
         var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         boolean interactive = console != null && console.isTerminal();
         var approval = new ConsoleEditApproval(console);
@@ -154,7 +154,8 @@ public final class Main {
              var applied = options.contains("--assist") ? AppliedTools.fromEnvironment(root, approval::confirmAction) : null;
              var mcp = options.contains("--mcp") ? GitHubMcp.fromEnvironment() : null) {
             UUID id = store.openSession(scope, resume);
-            var memory = new MemoryService(scope, store, gateway, telemetry);
+            var runner = new ConversationRunner(root, store, gateway, telemetry, approval,
+                    extraTools(root, options, applied, mcp == null ? null : mcp.tool()));
             System.out.println("Сессия: " + id);
             System.out.println("Введи поручение. Команды /remember <факт>, /forget <ID>, /exit.");
             while (true) {
@@ -166,41 +167,67 @@ public final class Main {
                     continue;
                 }
                 try {
-                    String command = line.strip();
-                    String[] words = command.split("\\s+", 2);
-                    String parameter = words.length == 2 ? words[1] : "";
-                    switch (words[0]) {
-                        case "/remember" -> System.out.println("Сохранено в памяти: " + memory.remember(parameter));
-                        case "/forget" -> System.out.println(memory.forget(parseId(parameter))
-                                ? "Запись удалена." : "Запись не найдена в этой рабочей папке.");
-                        default -> {
-                            try (var turn = store.beginTurn(scope, id)) {
-                                var context = new TurnContext(turn.snapshot(), memory, gateway, telemetry, line, limit);
-                                var workspaceSession = new WorkspaceSession(root, approval,
-                                        System.getenv("ERRANDLOOM_SKILL"));
-                                var tools = gatewayTools(root, workspaceSession, options);
-                                if (applied != null) {
-                                    tools.addAll(applied.tools());
-                                }
-                                if (mcp != null) {
-                                    tools.add(mcp.tool());
-                                }
-                                String answer = new AgentLoop(workspaceSession.contextualize(context), tools, 3,
-                                        telemetry).run(line);
-                                try {
-                                    turn.save(line, answer, context.summary());
-                                } catch (IOException exception) {
-                                    System.err.println("Ответ получен. Сохранить ход в сессию не удалось.");
-                                }
-                                printAnswer(answer);
-                            }
-                        }
+                    var result = runner.run(id, line, null);
+                    if (!result.stored()) {
+                        System.err.println("Ответ получен. Сохранить ход в сессию не удалось.");
                     }
+                    printAnswer(result.answer());
                 } catch (IOException | IllegalArgumentException | IllegalStateException exception) {
                     System.err.println(exception.getMessage());
                 }
             }
         }
+    }
+
+    private static int queue(String[] args) throws IOException {
+        UUID resume = null;
+        if (args.length == 4 && "--session".equals(args[1])) {
+            try {
+                resume = parseId(args[2]);
+            } catch (IllegalArgumentException exception) {
+                return usageError();
+            }
+        } else if (args.length != 2) {
+            return usageError();
+        }
+        String workspace = args[args.length - 1];
+        if (workspace.startsWith("--")) {
+            return usageError();
+        }
+        String scope = existingWorkspace(workspace).toString();
+        return QueuedChat.run(AgentDatabase.fromEnvironment(), scope, resume, System.console());
+    }
+
+    private static int runWorker(String[] args) throws IOException {
+        if (args.length < 2 || args[args.length - 1].startsWith("--")) {
+            return usageError();
+        }
+        var options = new HashSet<String>();
+        for (int i = 1; i < args.length - 1; i++) {
+            if (!WORKER_OPTIONS.contains(args[i]) || !options.add(args[i])) {
+                return usageError();
+            }
+        }
+        Path root = existingWorkspace(args[args.length - 1]);
+        var database = AgentDatabase.fromEnvironment();
+        try (var telemetry = AgentTelemetry.fromEnvironment();
+             var gateway = HttpModelGateway.fromEnvironment(telemetry);
+             var applied = options.contains("--assist") ? AppliedTools.fromEnvironment(root, (action, details) -> false) : null;
+             var mcp = options.contains("--mcp") ? GitHubMcp.fromEnvironment() : null) {
+            var runner = new ConversationRunner(root, new PostgresMemory(database), gateway, telemetry, preview -> false,
+                    extraTools(root, options, applied, mcp == null ? null : mcp.tool()));
+            new TaskWorker(new TaskStore(database, root.toString()), runner, telemetry).run();
+        }
+        return 0;
+    }
+
+    private static int runTelegram(String[] args) throws IOException {
+        if (args.length != 2 || args[1].startsWith("--")) {
+            return usageError();
+        }
+        String scope = existingWorkspace(args[1]).toString();
+        TelegramBot.runFromEnvironment(AgentDatabase.fromEnvironment(), scope);
+        return 0;
     }
 
     private static int watchReminders(String[] args) throws IOException {
@@ -235,10 +262,16 @@ public final class Main {
         return root;
     }
 
-    private static ArrayList<Tool> gatewayTools(Path workspace, WorkspaceSession session, Set<String> options) {
-        var tools = new ArrayList<>(session.tools());
+    private static List<Tool> extraTools(Path workspace, Set<String> options, AppliedTools applied, Tool mcp) {
+        var tools = new ArrayList<Tool>();
         if (options.contains("--shell")) {
             tools.add(new RunShellTool(new DockerSandbox(workspace)));
+        }
+        if (applied != null) {
+            tools.addAll(applied.tools());
+        }
+        if (mcp != null) {
+            tools.add(mcp);
         }
         return tools;
     }
@@ -263,6 +296,9 @@ public final class Main {
         System.err.println("Формат запуска: [--gateway [--shell] [--mcp] [--assist] [--chat [--session UUID]]] <рабочая-папка>.");
         System.err.println("Напоминания: --watch-reminders <рабочая-папка>.");
         System.err.println("Сохранённые сессии: --list-sessions <рабочая-папка>.");
+        System.err.println("Очередь: --queue [--session UUID] <рабочая-папка>.");
+        System.err.println("Воркер: --worker [--assist] [--shell] [--mcp] <рабочая-папка>.");
+        System.err.println("Telegram: --telegram <рабочая-папка>.");
         return 2;
     }
 }
