@@ -135,16 +135,25 @@ function Invoke-ErrandLoom {
         Write-Host '2. Одно поручение'
         Write-Host '3. Ожидание напоминаний'
         Write-Host '4. Локальное демо'
-        $mode = Read-Choice 'Режим' @('1', '2', '3', '4') '1'
+        Write-Host '5. Общая очередь в терминале'
+        Write-Host '6. Воркер общей очереди'
+        Write-Host '7. Telegram-бот'
+        $mode = Read-Choice 'Режим' @('1', '2', '3', '4', '5', '6', '7') '1'
         $workspace = Read-Workspace
-        $useGateway = $mode -eq '1' -or $mode -eq '2'
-        $useDatabase = $mode -eq '1' -or $mode -eq '3'
+        $useGateway = $mode -in @('1', '2', '6')
+        $useDatabase = $mode -in @('1', '3', '5', '6', '7')
         $localGateway = $false
         $memoryStack = $false
         $arguments = [Collections.Generic.List[string]]::new()
         if ($mode -eq '3') { $arguments.Add('--watch-reminders') }
+        if ($mode -eq '5') { $arguments.Add('--queue') }
+        if ($mode -eq '7') { $arguments.Add('--telegram') }
         if ($useGateway) {
-            $arguments.Add('--gateway')
+            if ($mode -eq '6') {
+                $arguments.Add('--worker')
+            } else {
+                $arguments.Add('--gateway')
+            }
             if ($mode -eq '1') { $arguments.Add('--chat') }
             if (Read-YesNo 'Включить assist (поиск, календари, напоминания)?') {
                 $arguments.Add('--assist')
@@ -220,6 +229,11 @@ function Invoke-ErrandLoom {
             }
         }
         if ($mode -eq '2' -and -not $useDatabase) { $env:ERRANDLOOM_DB_PASSWORD = $null }
+        if ($mode -eq '7') {
+            $env:ERRANDLOOM_TELEGRAM_OWNER_ID = Read-WithDefault 'Числовой ID владельца Telegram' (
+                Get-Setting 'ERRANDLOOM_TELEGRAM_OWNER_ID' '')
+            Set-RequiredSecret 'ERRANDLOOM_TELEGRAM_BOT_TOKEN' 'Токен Telegram-бота'
+        }
 
         $java = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME 'bin\java.exe' } else {
             (Get-Command java.exe -CommandType Application).Source
@@ -230,7 +244,7 @@ function Invoke-ErrandLoom {
         $classpath = Join-Path $PSScriptRoot 'build\install\ErrandLoomAgent\lib\*'
         $javaOptions = @('-Dstdout.encoding=UTF-8', '-Dstderr.encoding=UTF-8', '-cp', $classpath, 'com.errandloom.agent.cli.Main')
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-        if ($mode -eq '1') {
+        if ($mode -in @('1', '5')) {
             $id = Read-Session $java $javaOptions $workspace
             if ($id -ne '') {
                 $arguments.Add('--session')
