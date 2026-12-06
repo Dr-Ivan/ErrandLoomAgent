@@ -8,7 +8,7 @@ services:
       - "127.0.0.1:${ERRANDLOOM_DB_PORT:-55432}:5432"
   memory-db-init:
     image: postgres:16-alpine
-    entrypoint: ["psql", "-X", "--quiet", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=terse", "-f", "/memory.sql", "-f", "/reminders.sql"]
+    entrypoint: ["psql", "-X", "--quiet", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=terse", "-f", "/memory.sql", "-f", "/reminders.sql", "-f", "/tasks.sql"]
     environment:
       PGHOST: postgres
       PGDATABASE: postgres
@@ -18,6 +18,7 @@ services:
     volumes:
       - ./memory.sql:/memory.sql:ro
       - ./reminders.sql:/reminders.sql:ro
+      - ./tasks.sql:/tasks.sql:ro
     depends_on:
       postgres:
         condition: service_healthy
