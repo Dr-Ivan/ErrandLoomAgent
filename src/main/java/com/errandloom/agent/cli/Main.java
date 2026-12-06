@@ -11,11 +11,15 @@ import com.errandloom.agent.memory.PostgresMemory;
 import com.errandloom.agent.memory.TurnContext;
 import com.errandloom.agent.observability.AgentTelemetry;
 import com.errandloom.agent.sandbox.DockerSandbox;
+import com.errandloom.agent.storage.AgentDatabase;
+import com.errandloom.agent.tools.assist.AppliedTools;
 import com.errandloom.agent.tools.files.ListDirectoryTool;
 import com.errandloom.agent.tools.files.ListTreeTool;
 import com.errandloom.agent.tools.files.ReadFileTool;
 import com.errandloom.agent.tools.files.WorkspaceSession;
+import com.errandloom.agent.tools.reminder.ReminderWatch;
 import com.errandloom.agent.tools.shell.RunShellTool;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 
 import java.io.BufferedReader;
 import java.io.Console;
@@ -32,7 +36,9 @@ import java.util.Set;
 import java.util.UUID;
 
 public final class Main {
-    private static final Set<String> GATEWAY_OPTIONS = Set.of("--shell", "--mcp", "--chat");
+    private static final Set<String> GATEWAY_OPTIONS = Set.of("--shell", "--mcp", "--chat", "--assist");
+    private static final String WATCH_REMINDERS = "--watch-reminders";
+    private static final String LIST_SESSIONS = "--list-sessions";
 
     private Main() {}
 
@@ -50,11 +56,18 @@ public final class Main {
     }
 
     private static int run(String[] args) throws IOException {
+        if (args.length > 0 && WATCH_REMINDERS.equals(args[0])) {
+            return watchReminders(args);
+        }
+        if (args.length > 0 && LIST_SESSIONS.equals(args[0])) {
+            return listSessions(args);
+        }
         boolean useGateway = args.length > 0 && "--gateway".equals(args[0]);
         int workspaceIndex = args.length - 1;
         if (workspaceIndex < (useGateway ? 1 : 0) || (!useGateway && workspaceIndex != 0)
                 || GATEWAY_OPTIONS.contains(args[workspaceIndex]) || "--gateway".equals(args[workspaceIndex])
-                || "--session".equals(args[workspaceIndex])) {
+                || "--session".equals(args[workspaceIndex]) || WATCH_REMINDERS.equals(args[workspaceIndex])
+                || LIST_SESSIONS.equals(args[workspaceIndex])) {
             return usageError();
         }
         var options = new HashSet<String>();
@@ -101,11 +114,16 @@ public final class Main {
 
         String answer;
         if (useGateway) {
-            var session = new WorkspaceSession(workspace, new ConsoleEditApproval(console), System.getenv("ERRANDLOOM_SKILL"));
+            var approval = new ConsoleEditApproval(console);
+            var session = new WorkspaceSession(workspace, approval, System.getenv("ERRANDLOOM_SKILL"));
             var tools = gatewayTools(workspace, session, options);
             try (var telemetry = AgentTelemetry.fromEnvironment();
                  var gateway = HttpModelGateway.fromEnvironment(telemetry);
+                 var applied = options.contains("--assist") ? AppliedTools.fromEnvironment(workspace, approval::confirmAction) : null;
                  var mcp = options.contains("--mcp") ? GitHubMcp.fromEnvironment() : null) {
+                if (applied != null) {
+                    tools.addAll(applied.tools());
+                }
                 if (mcp != null) {
                     tools.add(mcp.tool());
                 }
@@ -130,8 +148,10 @@ public final class Main {
         int limit = TurnContext.limitFromEnvironment();
         var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         boolean interactive = console != null && console.isTerminal();
+        var approval = new ConsoleEditApproval(console);
         try (var telemetry = AgentTelemetry.fromEnvironment();
              var gateway = HttpModelGateway.fromEnvironment(telemetry);
+             var applied = options.contains("--assist") ? AppliedTools.fromEnvironment(root, approval::confirmAction) : null;
              var mcp = options.contains("--mcp") ? GitHubMcp.fromEnvironment() : null) {
             UUID id = store.openSession(scope, resume);
             var memory = new MemoryService(scope, store, gateway, telemetry);
@@ -156,9 +176,12 @@ public final class Main {
                         default -> {
                             try (var turn = store.beginTurn(scope, id)) {
                                 var context = new TurnContext(turn.snapshot(), memory, gateway, telemetry, line, limit);
-                                var workspaceSession = new WorkspaceSession(root, new ConsoleEditApproval(console),
+                                var workspaceSession = new WorkspaceSession(root, approval,
                                         System.getenv("ERRANDLOOM_SKILL"));
                                 var tools = gatewayTools(root, workspaceSession, options);
+                                if (applied != null) {
+                                    tools.addAll(applied.tools());
+                                }
                                 if (mcp != null) {
                                     tools.add(mcp.tool());
                                 }
@@ -178,6 +201,38 @@ public final class Main {
                 }
             }
         }
+    }
+
+    private static int watchReminders(String[] args) throws IOException {
+        if (args.length != 2 || args[1].startsWith("--")) {
+            return usageError();
+        }
+        Path root = existingWorkspace(args[1]);
+        ReminderWatch.run(AgentDatabase.fromEnvironment(), root.toString(), System.out);
+        return 0;
+    }
+
+    private static int listSessions(String[] args) throws IOException {
+        if (args.length != 2 || args[1].startsWith("--")) {
+            return usageError();
+        }
+        String scope = existingWorkspace(args[1]).toString();
+        var sessions = PostgresMemory.fromEnvironment().listSessions(scope);
+        System.out.println(new JsonMapper().writeValueAsString(sessions));
+        return 0;
+    }
+
+    private static Path existingWorkspace(String path) throws IOException {
+        Path root;
+        try {
+            root = Path.of(path).toRealPath();
+        } catch (InvalidPathException exception) {
+            throw new IOException("Путь к рабочей папке недопустим.");
+        }
+        if (!Files.isDirectory(root)) {
+            throw new IOException("Рабочая папка должна быть каталогом.");
+        }
+        return root;
     }
 
     private static ArrayList<Tool> gatewayTools(Path workspace, WorkspaceSession session, Set<String> options) {
@@ -205,7 +260,9 @@ public final class Main {
     }
 
     private static int usageError() {
-        System.err.println("Формат запуска: [--gateway [--shell] [--mcp] [--chat [--session UUID]]] <рабочая-папка>.");
+        System.err.println("Формат запуска: [--gateway [--shell] [--mcp] [--assist] [--chat [--session UUID]]] <рабочая-папка>.");
+        System.err.println("Напоминания: --watch-reminders <рабочая-папка>.");
+        System.err.println("Сохранённые сессии: --list-sessions <рабочая-папка>.");
         return 2;
     }
 }
