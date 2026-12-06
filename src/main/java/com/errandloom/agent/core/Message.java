@@ -10,6 +10,8 @@ public sealed interface Message {
 
     record WorkspaceContext(String json) implements Message {}
 
+    record MemoryContext(String json) implements Message {}
+
     record User(String text) implements Message {}
 
     sealed interface Assistant extends Message {}

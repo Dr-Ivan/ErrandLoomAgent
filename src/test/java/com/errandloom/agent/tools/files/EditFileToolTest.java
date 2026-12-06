@@ -100,7 +100,7 @@ class EditFileToolTest {
         Files.writeString(file, "Исходник.");
         Path rules = Files.writeString(workspace.root().resolve("AGENTS.md"), "Первая версия.");
         instructions.prepare(workspace.root());
-        instructions.publish();
+        instructions.markSent();
         var edit = new EditFileTool(workspace, instructions, ignored -> {
             Files.writeString(rules, "Обновлённые инструкции.");
             return true;
@@ -108,7 +108,8 @@ class EditFileToolTest {
 
         assertThrows(Tool.Rejected.class, () -> edit.execute(arguments("notes.txt", "Исходник", "Правка")));
         assertEquals("Исходник.", Files.readString(file));
-        assertEquals("Обновлённые инструкции.", instructions.publish().getFirst().text());
+        assertEquals("Обновлённые инструкции.", instructions.snapshot().getFirst().text());
+        instructions.markSent();
     }
 
     @Test

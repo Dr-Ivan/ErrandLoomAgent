@@ -4,6 +4,7 @@ import com.errandloom.agent.tools.files.EditApproval;
 import com.fasterxml.jackson.core.io.JsonStringEncoder;
 
 import java.io.Console;
+import java.util.List;
 import java.util.Locale;
 
 final class ConsoleEditApproval implements EditApproval {
@@ -23,6 +24,19 @@ final class ConsoleEditApproval implements EditApproval {
         terminal.printf("%nФайл %s, строка %d%n", quote(preview.path()), preview.line());
         terminal.printf("- %s%n+ %s%n", quote(preview.oldText()), quote(preview.newText()));
         String decision = terminal.readLine("Применить эту правку? Введи «да»: ");
+        return decision != null && decision.strip().equalsIgnoreCase("да");
+    }
+
+    boolean confirmAction(String action, List<String> details) {
+        if (terminal == null || !terminal.isTerminal()) {
+            System.out.println("Операция требует подтверждения в интерактивном терминале.");
+            return false;
+        }
+        terminal.printf("%n%s%n", action);
+        for (String detail : details) {
+            terminal.printf("  %s%n", quote(detail));
+        }
+        String decision = terminal.readLine("Подтвердить операцию? Введи «да»: ");
         return decision != null && decision.strip().equalsIgnoreCase("да");
     }
 

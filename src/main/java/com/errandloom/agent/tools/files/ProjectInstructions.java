@@ -45,8 +45,11 @@ final class ProjectInstructions {
         return ready;
     }
 
-    List<Instruction> publish() {
+    void markSent() {
         sent = Map.copyOf(prepared);
+    }
+
+    List<Instruction> snapshot() {
         var byScope = Comparator.comparingInt(Path::getNameCount).thenComparing(Path::toString);
         return prepared.entrySet().stream()
                 .sorted(Map.Entry.comparingByKey(byScope))
