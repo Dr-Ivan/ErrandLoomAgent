@@ -25,12 +25,16 @@ public final class MemoryService {
     }
 
     public UUID remember(String text) throws IOException {
+        return remember(text, null);
+    }
+
+    public UUID remember(String text, PostgresMemory.AfterWrite<UUID> afterWrite) throws IOException {
         String note = text.strip();
         if (note.isEmpty() || note.indexOf('\0') >= 0 || note.getBytes(StandardCharsets.UTF_8).length > NOTE_BYTES) {
             throw new IllegalArgumentException("Укажи текст записи объёмом до 2 КиБ.");
         }
         try (var operation = telemetry.start("memory.remember", SpanKind.INTERNAL)) {
-            UUID id = store.remember(workspace, note, gateway.embed("yandex-memory-doc", note));
+            UUID id = store.remember(workspace, note, gateway.embed("yandex-memory-doc", note), afterWrite);
             operation.success();
             return id;
         }
@@ -38,6 +42,10 @@ public final class MemoryService {
 
     public boolean forget(UUID id) throws IOException {
         return store.forget(workspace, id);
+    }
+
+    public boolean forget(UUID id, PostgresMemory.AfterWrite<Boolean> afterWrite) throws IOException {
+        return store.forget(workspace, id, afterWrite);
     }
 
     List<String> recall(String text) throws IOException {

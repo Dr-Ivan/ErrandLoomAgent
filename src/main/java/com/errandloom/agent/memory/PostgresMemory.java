@@ -23,7 +23,7 @@ public final class PostgresMemory {
 
     private final AgentDatabase database;
 
-    private PostgresMemory(AgentDatabase database) {
+    public PostgresMemory(AgentDatabase database) {
         this.database = database;
     }
 
@@ -33,30 +33,35 @@ public final class PostgresMemory {
 
     public UUID openSession(String workspace, UUID requested) throws IOException {
         try (var connection = database.connect()) {
-            if (requested != null) {
-                try (var statement = connection.prepareStatement(
-                        "SELECT 1 FROM agent_memory.sessions WHERE id = ? AND workspace = ?")) {
-                    statement.setObject(1, requested);
-                    statement.setString(2, workspace);
-                    try (var rows = statement.executeQuery()) {
-                        if (!rows.next()) {
-                            throw unknownSession();
-                        }
-                    }
-                }
-                return requested;
-            }
-            UUID id = UUID.randomUUID();
-            try (var statement = connection.prepareStatement(
-                    "INSERT INTO agent_memory.sessions (id, workspace) VALUES (?, ?)")) {
-                statement.setObject(1, id);
-                statement.setString(2, workspace);
-                statement.executeUpdate();
-            }
-            return id;
+            return openSession(connection, workspace, requested);
         } catch (SQLException exception) {
             throw databaseError();
         }
+    }
+
+    public static UUID openSession(Connection connection, String workspace, UUID requested)
+            throws SQLException, SessionNotFound {
+        if (requested != null) {
+            try (var statement = connection.prepareStatement(
+                    "SELECT 1 FROM agent_memory.sessions WHERE id = ? AND workspace = ?")) {
+                statement.setObject(1, requested);
+                statement.setString(2, workspace);
+                try (var rows = statement.executeQuery()) {
+                    if (!rows.next()) {
+                        throw new SessionNotFound();
+                    }
+                }
+            }
+            return requested;
+        }
+        UUID id = UUID.randomUUID();
+        try (var statement = connection.prepareStatement(
+                "INSERT INTO agent_memory.sessions (id, workspace) VALUES (?, ?)")) {
+            statement.setObject(1, id);
+            statement.setString(2, workspace);
+            statement.executeUpdate();
+        }
+        return id;
     }
 
     public SessionList listSessions(String workspace) throws IOException {
@@ -160,39 +165,63 @@ public final class PostgresMemory {
     }
 
     public UUID remember(String workspace, String text, float[] vector) throws IOException {
+        return remember(workspace, text, vector, null);
+    }
+
+    public UUID remember(String workspace, String text, float[] vector, AfterWrite<UUID> afterWrite) throws IOException {
         UUID id = UUID.randomUUID();
         Float[] components = new Float[vector.length];
         for (int i = 0; i < vector.length; i++) {
             components[i] = vector[i];
         }
-        try (var connection = database.connect(); var statement = connection.prepareStatement("""
-                INSERT INTO agent_memory.entries (id, workspace, text, embedding_space, dimensions, embedding)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """)) {
-            var array = connection.createArrayOf("real", components);
-            try {
-                statement.setObject(1, id);
-                statement.setString(2, workspace);
-                statement.setString(3, text);
-                statement.setString(4, EMBEDDING_SPACE);
-                statement.setInt(5, vector.length);
-                statement.setArray(6, array);
-                statement.executeUpdate();
+        try {
+            return database.transaction(connection -> {
+                try (var statement = connection.prepareStatement("""
+                        INSERT INTO agent_memory.entries (id, workspace, text, embedding_space, dimensions, embedding)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """)) {
+                    var array = connection.createArrayOf("real", components);
+                    try {
+                        statement.setObject(1, id);
+                        statement.setString(2, workspace);
+                        statement.setString(3, text);
+                        statement.setString(4, EMBEDDING_SPACE);
+                        statement.setInt(5, vector.length);
+                        statement.setArray(6, array);
+                        statement.executeUpdate();
+                    } finally {
+                        array.free();
+                    }
+                }
+                if (afterWrite != null) {
+                    afterWrite.save(connection, id);
+                }
                 return id;
-            } finally {
-                array.free();
-            }
+            });
         } catch (SQLException exception) {
             throw databaseError();
         }
     }
 
     public boolean forget(String workspace, UUID id) throws IOException {
-        try (var connection = database.connect(); var statement = connection.prepareStatement(
-                "DELETE FROM agent_memory.entries WHERE workspace = ? AND id = ?")) {
-            statement.setString(1, workspace);
-            statement.setObject(2, id);
-            return statement.executeUpdate() == 1;
+        return forget(workspace, id, null);
+    }
+
+    public boolean forget(String workspace, UUID id, AfterWrite<Boolean> afterWrite) throws IOException {
+        try {
+            return database.transaction(connection -> {
+                boolean removed;
+                try (var statement = connection.prepareStatement(
+                        "DELETE FROM agent_memory.entries WHERE workspace = ? AND id = ?")) {
+                    statement.setString(1, workspace);
+                    statement.setObject(2, id);
+                    removed = statement.executeUpdate() == 1;
+                }
+                if (afterWrite != null) {
+                    afterWrite.save(connection, removed);
+                }
+                return removed;
+            });
         } catch (SQLException exception) {
             throw databaseError();
         }
@@ -282,8 +311,19 @@ public final class PostgresMemory {
         return new IOException("Не удалось выполнить операцию с памятью PostgreSQL. Проверь стек памяти и его пароль.");
     }
 
-    private static IOException unknownSession() {
-        return new IOException("Сессия не найдена в этой рабочей папке.");
+    private static SessionNotFound unknownSession() {
+        return new SessionNotFound();
+    }
+
+    public static final class SessionNotFound extends IOException {
+        public SessionNotFound() {
+            super("Сессия не найдена в этой рабочей папке.");
+        }
+    }
+
+    @FunctionalInterface
+    public interface AfterWrite<T> {
+        void save(Connection connection, T result) throws SQLException;
     }
 
     public record SessionInfo(UUID id, int turns) {}
@@ -312,6 +352,10 @@ public final class PostgresMemory {
         }
 
         public void save(String user, String answer, Summary summary) throws IOException {
+            save(user, answer, summary, null);
+        }
+
+        public void save(String user, String answer, Summary summary, AfterWrite<String> afterWrite) throws IOException {
             try {
                 connection.setAutoCommit(false);
                 int turn = snapshot.lastTurn() + 1;
@@ -335,6 +379,9 @@ public final class PostgresMemory {
                     insert.setString(3, user);
                     insert.setString(4, answer);
                     insert.executeUpdate();
+                    if (afterWrite != null) {
+                        afterWrite.save(connection, answer);
+                    }
                     connection.commit();
                 }
             } catch (SQLException exception) {
